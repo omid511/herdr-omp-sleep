@@ -220,6 +220,11 @@ run_omp_resume() {
 		< <(jq -j '.runtime.command[] | ., "\u0000"' "$cursor")
 	while IFS= read -r -d '' value; do runtime_env+=("$value"); done \
 		< <(jq -j '.runtime.env | to_entries[] | "\(.key)=\(.value)", "\u0000"' "$cursor")
+	# A compiled Bun executable already contains its entry point. Its diagnostic
+	# execArgv and virtual entry are not arguments accepted by the OMP CLI.
+	case ${runtime_command[${#runtime_command[@]}-1]} in
+		'/$bunfs/'*|[A-Za-z]:/'~BUN/'*|[A-Za-z]:\\'~BUN'\\*) runtime_command=("${runtime_command[0]}") ;;
+	esac
 	# Everything above this line is the pre-sleep copy of this same conversation,
 	# drawn at whatever width the pane had then, and omp redraws the whole
 	# transcript at the width the pane has NOW (measured on 18.2.7). So the old
@@ -231,6 +236,9 @@ run_omp_resume() {
 	# render be the only copy. The session file is untouched either way.
 	printf '\033[H\033[2J\033[3J'
 	fg_job resume_exec "$sess" "$leaf" "$session_id"
+	if [ -s "$hint" ]; then
+		printf 'omp-pane: wake did not acknowledge the checkpoint; returning to the pager\n' >&2
+	fi
 	[ -s "$hint" ] || hand_back
 }
 
@@ -280,9 +288,8 @@ while :; do
 	fg_job omp-frozen "$sess" "$leaf" || { badge_awake; hand_back; }
 	badge_awake
 
-	# Waking consumes the legacy park marker, but keeps the completed cursor
-	# until a later sleep overwrites it or deliberate close cleans it up.
-	rm -f "$hint"
+	# Only the extension may consume this marker, after exact branch recovery.
+	[ -s "$hint" ] || printf '%s' "$sess" >"$hint"
 	run_omp_resume "$sess" "$leaf" "$session_id"
 done
 }

@@ -57,11 +57,13 @@ export default function sleepState(pi: ExtensionAPI) {
   };
   let openAsks = 0;
   const acknowledge = (ctx: ExtensionContext) => {
-    if (!ctx.isIdle() || openAsks > 0) return;
+    if (!ctx.isIdle() || ctx.hasPendingMessages() || openAsks > 0) return;
     let request: Position;
     try { request = JSON.parse(readFileSync(cursor, "utf8")); } catch { return; }
     if (request?.version !== 1 || request.pid !== process.pid || request.checkpointed !== false) return;
     try { if (!readFileSync(hint, "utf8").trim()) return; } catch { return; }
+    const jobs = ctx.getAsyncJobSnapshot();
+    if (jobs && (jobs.running.length > 0 || jobs.delivery.pendingJobIds.length > 0)) return;
     const current = position(ctx);
     if (!current) return;
     // Native tree navigation rewinds user messages, so checkpoint a non-message anchor.
@@ -134,11 +136,17 @@ export default function sleepState(pi: ExtensionAPI) {
         if (anchor?.type !== "custom" || anchor.customType !== "omp-sleep-anchor") throw new Error("Sleep branch checkpoint is missing");
         await ctx.waitForIdle();
         const result = await ctx.navigateTree(resumeLeaf, { summarize: false });
-        if (result.cancelled || ctx.sessionManager.getLeafId() !== resumeLeaf) throw new Error("Sleep branch restoration did not complete");
+        const branch = ctx.sessionManager.getBranch();
+        const checkpoint = branch.findIndex(entry => entry.id === resumeLeaf);
+        // OMP may restore its eval runtime context immediately after the anchor.
+        if (result.cancelled || checkpoint < 0 || branch.slice(checkpoint + 1).some(entry =>
+          entry.type !== "custom" && !(entry.type === "custom_message" && entry.customType === "eval-state-context")
+        )) throw new Error("Sleep branch restoration did not complete");
         restoring = false;
         delete process.env.OMP_SLEEP_RESUME_SESSION;
         delete process.env.OMP_SLEEP_RESUME_LEAF;
         sync(ctx, true);
+        rmSync(hint, { force: true });
         ctx.ui.notify(`Restored sleeping branch ${resumeLeaf}`, "info");
       } catch (error) {
         ctx.ui.notify(`Cannot restore sleeping branch: ${error instanceof Error ? error.message : String(error)}`, "error");

@@ -23,7 +23,11 @@ cache_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/frozen"
 mkdir -p "$cache_dir"
 leaf_key=auto
 if [ -n "$leaf" ]; then
-	leaf_key=$(printf '%s' "$leaf" | shasum -a 256 | cut -d' ' -f1)
+	if command -v sha256sum >/dev/null 2>&1; then
+		leaf_key=$(printf '%s' "$leaf" | sha256sum | cut -d' ' -f1)
+	else
+		leaf_key=$(printf '%s' "$leaf" | shasum -a 256 | cut -d' ' -f1)
+	fi
 fi
 base="$cache_dir/$(basename "${sess%.jsonl}").leaf-$leaf_key"
 

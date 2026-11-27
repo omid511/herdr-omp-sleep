@@ -25,6 +25,8 @@ function extension(manager: Manager, hasUI = true, askDialog?: ExtensionCommandC
   // This in-process double implements only the command surface exercised here.
   const ctx = {
     isIdle: () => true,
+    hasPendingMessages: () => false,
+    getAsyncJobSnapshot: () => null,
     hasUI, sessionManager: manager, setInterval() {},
     ui: { notify() {}, askDialog }, shutdown() { stopped = true; },
     async waitForIdle() {},
@@ -69,6 +71,20 @@ try {
   const cursor = join(dir, "frozen/test-pane.cursor.json");
   writeFileSync(cursor, JSON.stringify({ ...JSON.parse(readFileSync(live, "utf8")), checkpointed: false }));
   writeFileSync(join(dir, "frozen/test-pane.session"), file);
+  const queued = extension(manager);
+  queued.ctx.hasPendingMessages = () => true;
+  queued.events.get("session_start")!({}, queued.ctx);
+  assert.equal(JSON.parse(readFileSync(cursor, "utf8")).checkpointed, false, "queued messages prevent sleep");
+  queued.ctx.hasPendingMessages = () => false;
+  for (const pendingJobIds of [[], ["delivery"]]) {
+    queued.ctx.getAsyncJobSnapshot = () => ({
+      running: pendingJobIds.length ? [] : [{ id: "task", type: "task", status: "running", label: "task", startTime: 0 }],
+      recent: [],
+      delivery: { queued: pendingJobIds.length, delivering: false, pendingJobIds },
+    });
+    queued.events.get("session_switch")!({}, queued.ctx);
+    assert.equal(JSON.parse(readFileSync(cursor, "utf8")).checkpointed, false, "background work prevents sleep");
+  }
   const fork = await manager.fork();
   assert.ok(fork && manager.getSessionFile() !== file);
   owner.events.get("session_switch")!({}, owner.ctx);
@@ -92,11 +108,17 @@ try {
   process.env.OMP_SLEEP_RESUME_SESSION = checkpoint.sessionId;
   process.env.OMP_SLEEP_RESUME_LEAF = checkpoint.leafId;
   const restore = extension(resumed);
+  restore.ctx.navigateTree = async id => {
+    resumed.branch(id);
+    resumed.appendCustomMessageEntry("eval-state-context", "runtime context", false);
+    return { cancelled: false };
+  };
   await restore.commands.get("omp-sleep-resume").handler("", restore.ctx);
   assert.equal(restore.stopped(), false);
   const branch = JSON.stringify(resumed.getBranch());
   assert.ok(branch.includes("A_ONLY") && !branch.includes("B_ONLY"));
-  assert.equal(resumed.getLeafId(), checkpoint.leafId);
+  assert.equal(resumed.getLeafEntry()?.parentId, checkpoint.leafId);
+  assert.throws(() => readFileSync(join(dir, "frozen/test-pane.session")), { code: "ENOENT" });
 
   process.env.OMP_SLEEP_RESUME_SESSION = "wrong-session";
   process.env.OMP_SLEEP_RESUME_LEAF = checkpoint.leafId;

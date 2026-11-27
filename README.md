@@ -29,9 +29,9 @@ graph LR
     F -->|"omp-reap-idle: next tick"| C
 ```
 
-**`omp-reap-idle`** runs every 900 seconds and on the installed Herdr startup hook. For an idle, unfocused pane it resolves the actual OMP PID and reads that process's fresh pane snapshot. It requests a checkpoint and waits up to ten seconds for the running extension to acknowledge the exact file, session ID and tree leaf before sending SIGTERM. No acknowledgement means the pane stays awake. Other passes retire confirmed empty sessions, repair badges, revive parked panes, and prune state only when server identity and pane ownership permit it.
+**`omp-reap-idle`** runs every minute on Linux, every 15 minutes on macOS, and at Herdr startup. It inventories panes once, then checks ownership again before signaling. An idle, unfocused OMP process must acknowledge the exact file, session ID and tree leaf before the reaper sends SIGTERM. No acknowledgement means it stays awake.
 
-**`omp-pane`** consumes the completed per-pane checkpoint, not its startup `--resume` argument or the last entry in the journal. It passes the saved leaf to `omp-frozen`. On ENTER it resumes that file and invokes the local `/omp-sleep-resume` extension command, which uses OMP's native tree navigation before any model turn. The command checks both session ID and leaf. A missing/invalid checkpoint returns to the shell rather than selecting another branch. Ordinary user exit still returns to the shell.
+**`omp-pane`** consumes the completed per-pane checkpoint, not its startup `--resume` argument or the last entry in the journal. On Enter it resumes that file and navigates to the saved branch before any model turn. A failed wake retains the checkpoint and returns to the pager. An invalid checkpoint does not fall back to another branch.
 
 **`omp-frozen`** builds folded and unfolded views at the pane's real width. ENTER wakes; q/Ctrl-C returns to the shell; o/O changes folding; r rebuilds for a resized pane. Cache identity includes the session, **leaf**, width and folding mode. Journal writes, renderer changes and OMP upgrades invalidate cached views, but another branch's later entries cannot change the selected ancestry. A legacy one-argument invocation is accepted only when the renderer can identify an unambiguous tree.
 
@@ -86,18 +86,14 @@ A wrapped empty pane receives an empty `.session` signal and returns to its shel
 
 ## Requirements
 
-`install.sh` checks the first two before it installs anything:
-
-- macOS — the reaper is a launchd agent, and the scripts use BSD `stat -f` for file times.
-- `herdr`, `omp`, `bun`, `jq`, `less`, and `nc` on `PATH`. `bun` renders the transcript through omp's own formatter; it ships with omp itself.
-
-- OMP with the public `session_tree`, `getLeafId`, `navigateTree`, `askDialog` and managed timer extension APIs (verified with 18.1.11).
-Not version-checked by the installer, but required: herdr 0.8 or newer.
+- Linux with a reachable user systemd manager, or macOS with launchd.
+- `herdr` 0.9.5 or newer and `omp`, `bun`, `jq`, `less`, and `nc` on `PATH`.
+- Frozen transcript rendering uses the OMP source packages under Bun's global module directory; a standalone OMP binary does not supply those sources. An unavailable renderer does not prevent waking from the pager.
 
 ## Install
 
 ```bash
-git clone https://github.com/xenking/herdr-omp-sleep.git
+git clone https://github.com/omid511/herdr-omp-sleep.git
 cd herdr-omp-sleep
 ./install.sh
 ```
@@ -107,14 +103,14 @@ Options:
 - `--prefix DIR` — where the five scripts land. Default `~/.local/bin`.
 - `--idle-min N` — minutes of inactivity before a pane sleeps. Default `15`. The reaper also derives `EMPTY_MIN` from it: 4×, the grace given to a session with no conversation.
 - `--herdr-templates` — also rewrite existing herdr pane templates from `command = "omp"` to `command = "omp-pane"`, backing up every file it touches and printing the list.
-- `--uninstall` — remove the scripts, the extension and the launchd agent (see [Uninstall](#uninstall)).
+- `--uninstall` — remove the installed scripts, extensions, and scheduler; keep frozen state.
 - `-h`, `--help`
 
-This installs the five scripts (`omp-pane`, `omp-frozen`, `omp-render`, `omp-hist`, `omp-reap-idle`) into `--prefix`; two extensions (`draft-keeper.ts`, `full-hist.ts`) into `$PI_CODING_AGENT_DIR/extensions` (default `~/.omp/agent/extensions`); and a launchd agent at `~/Library/LaunchAgents/com.$(id -un).omp-reap-idle.plist`, labelled `com.$(id -un).omp-reap-idle`, that runs the reaper every 900 seconds with `IDLE_MIN` set from `--idle-min` in its environment and stderr logged to `~/.local/state/omp-reap.err`.
+The installer copies the five commands into `--prefix` and installs `draft-keeper.ts`, `full-hist.ts`, and `sleep-state.ts` into `$PI_CODING_AGENT_DIR/extensions` (default `~/.omp/agent/extensions`). On Linux it uses `omp-reap-idle.timer` and the user journal; existing user unit files stay in place, with installer-managed drop-ins. On macOS it uses a launchd agent. Both use the Herdr startup hook to revive parked panes after a server restart.
 
 Make sure `--prefix` is on `PATH`: herdr templates launch the bare command name `omp-pane`, and the reaper does the same when it parks a pane that started life as bare `omp`. `install.sh` checks this itself and warns if it isn't.
 
-Nothing needs restarting for panes that are already running plain `omp` — the reaper wraps them into the sleep loop itself, the first time they go idle.
+Already-running OMP processes need to reload the sleep extension before they can provide a fresh checkpoint. Do not restart a pane with an unresolved branch or an unsent draft just to load the extension.
 
 ```bash
 ./install.sh --prefix ~/.local/bin --idle-min 20 --herdr-templates
@@ -122,7 +118,11 @@ Nothing needs restarting for panes that are already running plain `omp` — the 
 
 ## Configuration
 
-The only tunable is idle timeout, and the installer keeps two copies of its default in sync. `--idle-min N` writes `N` into `EnvironmentVariables.IDLE_MIN` inside the launchd plist — what the scheduled reaper reads — and, if `N` isn't the built-in `15`, `install.sh` also rewrites the `IDLE_MIN=${IDLE_MIN:-15}` default line inside the installed `omp-reap-idle` itself, with a one-line `sed`. That second step is why running `omp-reap-idle` by hand, with no environment set, inspects exactly the panes the scheduled job would — the manual default and the plist's value are never allowed to drift apart.
+`--idle-min N` configures the installed reaper, scheduler, and startup hook to use the same threshold. Linux users upgrading an existing two-minute setup should pass `--idle-min 2` explicitly.
+
+## Collie
+
+Open the sleeping pane in Collie's **Terminal** view and send **Enter**. Wait for OMP to return before sending a chat reply. The wrapper keeps the Herdr agent identity as `omp` and uses `omp (sleeping)` as display metadata, so Collie can retain the matching session reference. The frozen terminal shows the exact saved branch; the chat view is not a substitute for it when two panes share a session file.
 
 ## Verify
 
@@ -140,15 +140,17 @@ A bare run sweeps every pane, which is what the schedule wants and the wrong thi
 omp-reap-idle --pane wD:p3
 ```
 
-See what a real run — scheduled or manual — actually did:
+Manual runs report their actions on the terminal. Scheduled Linux runs write to the user journal; macOS uses the launchd job's configured log paths.
+Check the schedule itself:
+
+On Linux:
 
 ```bash
-tail ~/.local/state/omp-reap.log
+systemctl --user list-timers omp-reap-idle.timer
+journalctl --user -u omp-reap-idle.service -n 30
 ```
 
-Each timestamped line is one of: `slept <pane> pid=<pid> idle=<n>m resume=<path>` for a pane it put to sleep, `skip <pane> unsent draft (<n> bytes), left awake` for one a draft protected, or `WARN <pane> omp still alive, left at shell` for a bare pane that didn't drop to its shell after SIGTERM.
-
-Check the schedule itself:
+On macOS:
 
 ```bash
 launchctl print gui/$(id -u)/com.$(id -un).omp-reap-idle | grep -E 'state|runs'
@@ -160,16 +162,15 @@ launchctl print gui/$(id -u)/com.$(id -un).omp-reap-idle | grep -E 'state|runs'
 ./install.sh --uninstall
 ```
 
-Removes the five scripts from `--prefix`, both extensions from the extensions directory, and the launchd agent. `~/.omp/agent/frozen/` — session hints, parked markers, rendered views, unsent drafts — is left in place. As the uninstaller itself puts it: "Panes parked right now keep their frozen view until you press ENTER."
+Wake panes you still need before uninstalling. The installer removes the scripts and extensions but leaves the frozen directory and session journals intact. On Linux a pre-existing timer file is preserved but disabled.
 
 ## Limits
 
-- macOS only: the reaper is a launchd agent and the scripts shell out to BSD `stat -f`.
 - herdr panes only: the pane wrapper and the draft extension both key off `HERDR_PANE_ID`, which only exists inside a herdr pane.
 - A pane launched from a herdr template whose `command` is still bare `omp` is not wrapped at birth. It still sleeps — the reaper retrofits the wrapper by parking the pane with `omp-pane --parked` after the kill — but that path needs the pane to fall back to a shell first, and logs `WARN … omp still alive, left at shell` if it doesn't. `--herdr-templates` removes the retrofit by wrapping such panes from the start.
 - Already-running OMP processes cannot acquire a newly installed extension automatically. Until a pane has a fresh `sleep-state.ts` snapshot, the reaper leaves it awake. Do not restart a shared-file branch blindly merely to upgrade it: first preserve/choose the intended branch in OMP.
 - Old parked panes without a saved cursor cannot have their former branch reconstructed reliably. They are not automatically revived to a guessed tip. Select the desired branch manually; future sleeps will capture it once the extension is loaded.
-- A herdr pane id that gets reused by an unrelated new pane can have a stale draft restored into it. The reaper drops drafts for pane ids herdr no longer lists, so this needs the id to come back within one 900-second tick. It lands visibly in the composer and is deletable, not silently sent anywhere.
+- The reaper retains durable checkpoints for absent panes rather than inferring deletion from an incomplete inventory. A reused pane ID is not proof of ownership.
 - A draft containing an attachment keeps its pane awake indefinitely, until you send or clear it — there's no timeout on that guard.
 - herdr's agent row for a pane can stop tracking that pane. Every omp started inside it reports through the same integration, so a nested session takes the row over, and when that one exits the row keeps its last state: a pane sat on a grey `done` for hours, its `state_change_seq` frozen, while the real omp ran turns underneath. Nothing outside can repair it — herdr accepts `pane.clear_agent_authority` and `pane.report_agent_session` from an official source with `ok` and applies neither. The next omp *start* in that pane fixes it, which sleeping and waking the pane does for you. The guards above are written so that a lying row costs you a delayed sleep, never a killed session.
 - OMP may still append diagnostic exit records or repair interrupted tool calls. The saved non-message checkpoint determines resume position, not the physical last record; the original shared journal is never rewritten or split by this package.

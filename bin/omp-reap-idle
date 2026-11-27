@@ -12,8 +12,7 @@
 #
 # Env: IDLE_MIN (default 15) — minutes a conversation must be untouched.
 #      EMPTY_MIN (default 4x IDLE_MIN) — omp uptime before a pane whose session
-#      has no turns at all is retired to its shell. Also the grace for a pane
-#      herdr still calls focused.
+#      has no turns at all is retired to its shell.
 #      DRY_RUN=1 to only print.
 # Args: --pane <id> — consider only that pane. A bare run sweeps every pane,
 #      which is right for the schedule and wrong for a test: verifying one
@@ -27,6 +26,19 @@ EMPTY_MIN=${EMPTY_MIN:-$((IDLE_MIN * 4))}
 
 ONLY=""
 [ "${1:-}" = --pane ] && ONLY=${2:?usage: omp-reap-idle [--pane <id>]}
+OS=$(uname -s)
+
+file_mtime() {
+	if [ "$OS" = Darwin ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi
+}
+
+file_size() {
+	if [ "$OS" = Darwin ]; then stat -f %z "$1"; else stat -c %s "$1"; fi
+}
+
+sha256_stdin() {
+	if [ "$OS" = Darwin ]; then shasum -a 256; else sha256sum; fi | cut -d' ' -f1
+}
 
 # The extension and both transport scripts share this state root. The live
 # file is per PID; `.session` remains a plain legacy park marker.
@@ -38,29 +50,22 @@ LIVE_MAX_AGE_MS=15000
 # is the interpreter plus the package entry point (`bun …/dist/cli.js`).
 # Matching only `bin/omp` left every pane that woke once unparkable
 # (2026-09-23).
-OMP_CMD_RE='bin/omp(\s|$)|pi-coding-agent/dist/cli\.js(\s|$)'
+OMP_CMD_RE='(^|/)omp(\s|$)|pi-coding-agent/dist/cli\.js(\s|$)'
 
 # Must match badge_label in omp-pane.
 BADGE="omp (sleeping)"
-LOG="$HOME/.local/state/omp-reap.log"
-mkdir -p "$(dirname "$LOG")"
-mkdir -p "$FROZEN_DIR"
+# The scheduler collects stderr; do not append a second, unbounded log.
 
-# Every conclusion this script draws — which frame is litter, which pane needs
-# reviving, which row needs a badge — is about ONE server's pane namespace, the
-# default one whose panes own the frames under ~/.omp/agent/frozen. A named
-# session (`herdr --session <name>`) has its own disjoint namespace, so its
-# answers are not wrong, they are about somebody else: on 2026-09-03 a probe
-# server holding a single pane satisfied the prune's "did herdr answer at all"
-# check and every one of the 68 real frames on this machine looked like litter.
-# Non-emptiness was never the invariant; identity is. Refuse the whole run
-# rather than gate one loop, because no loop here survives the wrong server.
+# Pane IDs and their durable files belong to the default server. A named
+# server can reuse IDs; selecting it cannot prove ownership of shared state.
 default_sock="$HOME/.config/herdr/herdr.sock"
-if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ "$HERDR_SOCKET_PATH" != "$default_sock" ]; then
-	printf 'refusing: HERDR_SOCKET_PATH=%s is not the default server (%s)\n' \
-		"$HERDR_SOCKET_PATH" "$default_sock" >&2
+if [ "${HERDR_SOCKET_PATH:-${HERDR_SOCKET:-$default_sock}}" != "$default_sock" ] ||
+	[ "${HERDR_SOCKET:-$default_sock}" != "$default_sock" ]; then
+	printf 'refusing: the selected Herdr socket does not own the default frozen state\n' >&2
 	exit 0
 fi
+export HERDR_SOCKET_PATH="$default_sock"
+mkdir -p "$FROZEN_DIR"
 
 now=$(date +%s)
 slept=0
@@ -74,7 +79,56 @@ revived=0
 # treating focus as one signal among many, which is how the pane you were
 # reading got slept (see the veto in the loop below).
 focused_pane=$(herdr api snapshot 2>/dev/null |
-	jq -r '.result.snapshot.focused_pane_id // empty')
+	jq -er '.result.snapshot | objects | .focused_pane_id // ""')
+panes_json=$(herdr pane list | jq -ce '.result.panes | arrays')
+agents_json=$(herdr agent list | jq -ce '.result.agents | arrays')
+inventory=$(jq -nr --argjson panes "$panes_json" --argjson agents "$agents_json" '
+	($agents | INDEX(.pane_id)) as $rows
+	| $panes | to_entries[]
+	| .key as $index | .value
+	| $rows[.pane_id] as $row
+	| [$index, .pane_id,
+		(if ($row | .agent_status == "working" or .agent_status == "blocked") or
+			(.terminal_title // "" | test("[\u2800-\u28ff]"))
+		 then "busy" elif $row then "idle" else "unclaimed" end),
+		($row.agent // "-"), (if .display_agent then "labelled" else "-" end)]
+	| @tsv')
+
+# Keep one discovery observation per inventory index. A missing pane stays
+# missing for this sweep; never treat a failed RPC as an empty foreground.
+process_cache=()
+process_info() {
+	local pane=$1
+	herdr pane process-info --pane "$pane" 2>/dev/null |
+		jq -ce '.result.process_info.foreground_processes | arrays' 2>/dev/null
+}
+
+discover_processes() {
+	local index=$1 pane=$2
+	if [ -z "${process_cache[$index]+set}" ]; then
+		process_cache[$index]=$(process_info "$pane") || process_cache[$index]=
+	fi
+	pinfo=${process_cache[$index]}
+	[ -n "$pinfo" ]
+}
+
+still_owns_pane() {
+	local pane=$1 pid=$2 focus foreground
+	focus=$(herdr api snapshot 2>/dev/null |
+		jq -er '.result.snapshot | objects | .focused_pane_id // ""') || return 1
+	[ "$focus" != "$pane" ] && [ ! -s "$FROZEN_DIR/$pane.draft" ] || return 1
+	foreground=$(process_info "$pane") || return 1
+	jq -e --arg pid "$pid" --arg re "$OMP_CMD_RE" \
+		'any(.[]; (.pid | tostring) == $pid and (.cmdline | strings | test($re)))' \
+		<<<"$foreground" >/dev/null
+}
+
+restore_shell_pid() {
+	jq -er '
+		select(length == 1 and
+			(.[0].cmdline | strings | test("^([^[:space:]]*/)?-?(bash|zsh|fish|sh|dash|ksh|ash|nu|csh|tcsh)([[:space:]]+(-[il]+|--login|--interactive))*[[:space:]]*$")))
+		| .[0].pid // empty' <<<"$1"
+}
 
 # Idle age comes from the last real conversation turn, NOT the file mtime.
 # Plenty of things append to a session without you touching it — idle
@@ -94,12 +148,11 @@ idle_minutes() {
 # command: one stray character left in wC:p1W turned a revival into
 # `zsh: bad pattern: я[200~omp-pane …` and left that pane a bare shell while the
 # other 59 came back (2026-09-03). Kill the line first. ctrl+u, not ctrl+c —
-# the foreground process here is only known NOT to be omp or a pager, so it can
-# be something of the human's that an interrupt would take down.
+# even in a shell it is the wrong tool for clearing an editing buffer.
 pane_run_clean() {
 	local pane=$1
 	shift
-	herdr pane send-keys "$pane" ctrl+u >/dev/null 2>&1 || true
+	herdr pane send-keys "$pane" ctrl+u >/dev/null 2>&1 || return 1
 	herdr pane run "$pane" "$@" >/dev/null 2>&1
 }
 
@@ -250,7 +303,7 @@ write_pending_cursor() {
 	mv -f "$tmp" "$target"
 }
 
-while IFS=$'\t' read -r pane sess; do
+while IFS=$'\t' read -r index pane status label display; do
 	[ -n "$pane" ] || continue
 	[ -z "$ONLY" ] || [ "$pane" = "$ONLY" ] || continue
 
@@ -266,8 +319,6 @@ while IFS=$'\t' read -r pane sess; do
 	if [ -n "$focused_pane" ] && [ "$pane" = "$focused_pane" ]; then
 		if [ "${DRY_RUN:-0}" = 1 ]; then
 			printf 'skip %s focused\n' "$pane"
-		else
-			printf '%s skip %s focused\n' "$(date +%FT%T)" "$pane" >>"$LOG"
 		fi
 		continue
 	fi
@@ -279,16 +330,19 @@ while IFS=$'\t' read -r pane sess; do
 	# Checked first: a pane can hold a draft before it has a session file.
 	draft="$FROZEN_DIR/$pane.draft"
 	if [ -s "$draft" ]; then
-		why="$pane unsent draft ($(stat -f %z "$draft") bytes), left awake"
+		size=$(file_size "$draft" 2>/dev/null) || continue
+		why="$pane unsent draft ($size bytes), left awake"
 		if [ "${DRY_RUN:-0}" = 1 ]; then
 			printf 'skip %s\n' "$why"
 		else
-			printf '%s skip %s\n' "$(date +%FT%T)" "$why" >>"$LOG"
+			printf '%s skip %s\n' "$(date +%FT%T)" "$why" >&2
 		fi
 		continue
 	fi
 
-pinfo=$(herdr pane process-info --pane "$pane" 2>/dev/null)
+[ "$status" = idle ] || continue
+compgen -G "$FROZEN_DIR/$pane.live.*.json" >/dev/null || continue
+discover_processes "$index" "$pane" || continue
 
 # Target an exact omp PID and its matching, fresh root-TUI snapshot. The
 # command line and herdr's reported session are deliberately ignored:
@@ -298,8 +352,7 @@ sess=
 session_id=
 leaf=
 for candidate_pid in $(printf '%s' "$pinfo" |
-	jq -r --arg re "$OMP_CMD_RE" '.result.process_info.foreground_processes[]?
-		| select(.cmdline | test($re)) | .pid'); do
+	jq -r --arg re "$OMP_CMD_RE" '.[] | select(.cmdline | strings | test($re)) | .pid'); do
 	valid_pid "$candidate_pid" || continue
 	if load_live_snapshot "$pane" "$candidate_pid"; then
 		pid=$candidate_pid
@@ -325,8 +378,10 @@ esac
 # (idleTimeoutSeconds=300) appends without adding a user turn, so the turn
 # clock below cannot see it. If the file moved in the last minute, leave
 # this pane alone and catch it next tick — never SIGTERM mid-compaction.
-if [ -f "$sess" ] && [ $((now - $(stat -f %m "$sess"))) -lt 60 ]; then
-	continue
+mtime=
+if [ -f "$sess" ]; then
+	mtime=$(file_mtime "$sess" 2>/dev/null) || continue
+	[ $((now - mtime)) -ge 60 ] || continue
 fi
 
 	# A session nobody ever typed into — an omp opened in a pane and left at an
@@ -340,14 +395,15 @@ fi
 		# A session nobody ever typed into has nothing to render. Retire it
 		# instead; the empty `.session` tells a wrapped pane to hand back to
 		# its shell, while a bare pane gets no stale marker at all.
-		age=$(pid_minutes "$pid")
+		age=$(pid_minutes "$pid") || continue
 		[ -n "$age" ] && [ "$age" -ge "$EMPTY_MIN" ] || continue
 		if [ "${DRY_RUN:-0}" = 1 ]; then
 			printf 'would retire %-8s pid=%-7s up=%sm (no turns)\n' \
 				"$pane" "$pid" "$age"
 			continue
 		fi
-		clear_cursor_record "$pane"
+		still_owns_pane "$pane" "$pid" || { process_cache[$index]=; continue; }
+		clear_cursor_record "$pane" "$pid"
 		clear_live_record "$pane" "$pid"
 		rm -f "$FROZEN_DIR/$pane.ans" "$FROZEN_DIR/$pane.session"
 		if [ "$wrapped" = 1 ]; then
@@ -357,9 +413,10 @@ fi
 			rm -f "$FROZEN_DIR/$pane.session"
 			continue
 		fi
+		unset 'process_cache[index]'
 		clear_live_record "$pane" "$pid"
 		printf '%s retired %s pid=%s up=%sm (no turns) %s\n' \
-			"$(date +%FT%T)" "$pane" "$pid" "$age" "$sess" >>"$LOG"
+			"$(date +%FT%T)" "$pane" "$pid" "$age" "$sess" >&2
 		retired=$((retired + 1))
 		continue
 	fi
@@ -368,9 +425,12 @@ fi
 	# only for the retirement branch above; sleeping it would guess a tip.
 	[ -n "$leaf" ] || continue
 
-	age=$(idle_minutes "$sess")
+	age=$(idle_minutes "$sess") || age=
 	# No parseable turn in the tail — fall back to the file clock.
-	[ -n "$age" ] || age=$(((now - $(stat -f %m "$sess")) / 60))
+	if [ -z "$age" ]; then
+		[ -n "$mtime" ] || continue
+		age=$(((now - mtime) / 60))
+	fi
 	# The turn clock measures the CONVERSATION, not the human. Reading a woken
 	# pane — paging the session tree, scrolling back — writes no turn, so a
 	# session resumed after a night away reads as `idle=1107m` and goes
@@ -379,7 +439,7 @@ fi
 	# been in front of you since it started, so ENTER buys a full IDLE_MIN.
 	# ponytail: no screen-diff signal — an idle omp's grid still changes every
 	# tick (burn-rate cell), so hashing it would sleep nothing, ever.
-	up=$(pid_minutes "$pid")
+	up=$(pid_minutes "$pid") || continue
 	if [ -n "$up" ] && [ "$up" -lt "$age" ]; then age=$up; fi
 	[ "$age" -ge "$IDLE_MIN" ] || continue
 
@@ -407,10 +467,14 @@ fi
 		kill -0 "$pid" 2>/dev/null || break
 		sleep 0.1
 	done
-	if [ "$ready" != 1 ]; then
+	if [ "$ready" != 1 ] || ! still_owns_pane "$pane" "$pid"; then
+		process_cache[$index]=
 		clear_pending_cursor "$pane" "$pid"
-		rm -f "$FROZEN_DIR/$pane.session"
-		printf '%s skip %s checkpoint not acknowledged, left awake\n' "$(date +%FT%T)" "$pane" >>"$LOG"
+		if [ "$(cat "$FROZEN_DIR/$pane.session" 2>/dev/null)" = "$sess" ]; then
+			rm -f "$FROZEN_DIR/$pane.session"
+		fi
+		printf '%s skip %s checkpoint or foreground ownership not confirmed, left awake\n' \
+			"$(date +%FT%T)" "$pane" >&2
 		continue
 	fi
 	sess=$cursor_session
@@ -437,8 +501,9 @@ fi
 	fi
 	clear_live_record "$pane" "$pid"
 	printf '%s slept %s pid=%s idle=%sm resume=%s\n' \
-		"$(date +%FT%T)" "$pane" "$pid" "$age" "$sess" >>"$LOG"
+		"$(date +%FT%T)" "$pane" "$pid" "$age" "$sess" >&2
 	slept=$((slept + 1))
+	unset 'process_cache[index]'
 
 	[ "$wrapped" = 1 ] && continue
 
@@ -449,33 +514,13 @@ fi
 	# to actually be gone, and bail rather than guess if it lingers.
 	for _ in $(seq 20); do
 		sleep 0.5
-		printf '%s' "$(herdr pane process-info --pane "$pane" 2>/dev/null)" \
-			| jq -e --arg re "$OMP_CMD_RE" '.result.process_info.foreground_processes[]?
-				| select(.cmdline | test($re))' >/dev/null 2>&1 || break
+		pinfo=$(process_info "$pane") || { process_cache[$index]=; break; }
+		if restore_shell_pid "$pinfo" >/dev/null; then
+			pane_run_clean "$pane" omp-pane --parked || process_cache[$index]=
+			break
+		fi
 	done
-	if herdr pane process-info --pane "$pane" 2>/dev/null \
-		| jq -e --arg re "$OMP_CMD_RE" '.result.process_info.foreground_processes[]?
-			| select(.cmdline | test($re))' >/dev/null 2>&1; then
-		printf '%s WARN %s omp still alive, left at shell\n' \
-			"$(date +%FT%T)" "$pane" >>"$LOG"
-		continue
-	fi
-	pane_run_clean "$pane" omp-pane --parked || true
-done < <(herdr agent list | jq -r --argjson p "$(herdr pane list)" '
-	# `working`/`blocked` in the row is the first-choice "leave it alone", but
-	# the row can freeze: a nested session that reports and exits leaves the
-	# pane stuck on its last state (wC:p1 sat on `done` for hours while omp
-	# ran turns underneath, 2026-08-07). Since the status filter alone can no
-	# longer be trusted to notice a live turn, second-guess it with something
-	# the pane writes itself — omp puts a braille spinner in the terminal
-	# title while a turn is running and `>` when it is waiting for you.
-	($p.result.panes // []) as $panes
-	| .result.agents[]
-	| select(.agent_status == "working" or .agent_status == "blocked" | not)
-	| . as $a
-	| ($panes[] | select(.pane_id == $a.pane_id) | .terminal_title // "") as $title
-	| select($title | test("[\u2800-\u28ff]") | not)
-	| "\($a.pane_id)\t\($a.agent_session.value // "")"')
+done <<<"$inventory"
 
 # Two labels this pass repairs from outside, both caused by a wrapper body that
 # bash froze at exec (a long-lived wrapper never re-execs, so it can never grow
@@ -489,41 +534,42 @@ done < <(herdr agent list | jq -r --argjson p "$(herdr pane list)" '
 #    state change, which a long turn defers indefinitely (wD:p1D).
 badger=$(command -v "$(dirname "$0")/omp-pane" 2>/dev/null || command -v omp-pane 2>/dev/null || true)
 [ "$slept" = 0 ] || sleep 2 # give a pane just killed a moment to reach its pager
-labels=$(herdr agent list | jq -r '.result.agents[]? | "\(.pane_id)\t\(.agent)"')
-panes_json=$(herdr pane list)
 parked_panes=
-while read -r pane; do
+while IFS=$'\t' read -r index pane status label display; do
 	[ -n "$pane" ] && [ -n "$badger" ] || continue
 	[ -z "$ONLY" ] || [ "$pane" = "$ONLY" ] || continue
-	label=$(printf '%s' "$labels" | awk -F'\t' -v p="$pane" '$1 == p { print $2 }')
-	pinfo=$(herdr pane process-info --pane "$pane" 2>/dev/null)
-	if { [ -z "$label" ] || [ "$label" = "$BADGE" ]; } && printf '%s' "$pinfo" |
-		jq -e --arg re "$OMP_CMD_RE" '.result.process_info.foreground_processes[]?
-			| select(.cmdline | test($re))' >/dev/null 2>&1; then
+	# Owned unlabelled panes without a frame need no repair probe, except
+	# legacy sleeping rows (which may need to be reclaimed after wake).
+	if [ "$label" != "-" ] && [ "$label" != "$BADGE" ] &&
+		[ "$display" != labelled ] && [ ! -s "$FROZEN_DIR/$pane.ans" ]; then
+		continue
+	fi
+	discover_processes "$index" "$pane" || continue
+	if { [ "$label" = "-" ] || [ "$label" = "$BADGE" ]; } &&
+		jq -e --arg re "$OMP_CMD_RE" 'any(.[]; .cmdline | strings | test($re))' \
+			<<<"$pinfo" >/dev/null; then
 		if [ "${DRY_RUN:-0}" = 1 ]; then
 			printf 'would claim %s (live omp, no row)\n' "$pane"
 		else
-			"$badger" --awake "$pane"
+			"$badger" --awake "$pane" 2>/dev/null || continue
 			printf '%s claimed %s (live omp released by an old wrapper)\n' \
-				"$(date +%FT%T)" "$pane" >>"$LOG"
+				"$(date +%FT%T)" "$pane" >&2
 			badged=$((badged + 1))
 		fi
 		continue
 	fi
-	printf '%s' "$pinfo" |
-		jq -e '.result.process_info.foreground_processes[]?
-			| select(.cmdline | test("omp-frozen"))' >/dev/null 2>&1 || continue
+	jq -e 'any(.[]; .cmdline | strings | test("omp-frozen"))' <<<"$pinfo" >/dev/null || continue
 	parked_panes="$parked_panes $pane"
 	[ "$label" != "$BADGE" ] || continue
 	if [ "${DRY_RUN:-0}" = 1 ]; then
 		printf 'would badge %s (parked, wrapper too old to label itself)\n' "$pane"
 		continue
 	fi
-	"$badger" --badge "$pane"
+	"$badger" --badge "$pane" 2>/dev/null || continue
 	printf '%s badged %s (parked by a pre-badge wrapper)\n' \
-		"$(date +%FT%T)" "$pane" >>"$LOG"
+		"$(date +%FT%T)" "$pane" >&2
 	badged=$((badged + 1))
-done < <(printf '%s' "$panes_json" | jq -r '.result.panes[]? | .pane_id')
+done <<<"$inventory"
 
 # Make a sleeping row findable. herdr's agents panel orders by space or by
 # attention (`ui.agent_panel_sort`) and has no recency order at all, so 55
@@ -537,22 +583,18 @@ done < <(printf '%s' "$panes_json" | jq -r '.result.panes[]? | .pane_id')
 # A frame survives a wake, so track actual parked pagers in the pass above;
 # clearing a live pane's display label must not depend on a stale frame or on
 # the raw agent name (a parked pane now retains the canonical `omp` owner).
-labelled=$(herdr pane list |
-	jq -r '.result.panes[]? | select(.display_agent) | .pane_id')
-while read -r pane; do
+while IFS=$'\t' read -r index pane status label display; do
 	[ -n "$pane" ] || continue
 	[ -z "$ONLY" ] || [ "$pane" = "$ONLY" ] || continue
 	if [[ " $parked_panes " != *" $pane "* ]]; then
-		case " $(printf '%s' "$labelled" | tr '\n' ' ') " in
-		*" $pane "*)
+		if [ "$display" = labelled ] && [ -n "${process_cache[$index]:-}" ]; then
 			if [ "${DRY_RUN:-0}" = 1 ]; then
 				printf 'would unlabel %-8s (awake)\n' "$pane"
 			else
 				herdr pane report-metadata "$pane" --source omp-pane \
 					--clear-display-agent >/dev/null 2>&1 || true
 			fi
-			;;
-		esac
+		fi
 		continue
 	fi
 	# Display metadata follows the same completed cursor as revival. Frame
@@ -567,7 +609,10 @@ while read -r pane; do
 	# autolearn, so a pane whose last real turn was hours ago would advertise
 	# itself as minutes old — the exact lie idle_minutes() exists to avoid.
 	mins=$(idle_minutes "$sess") || mins=
-	[ -n "$mins" ] || mins=$(((now - $(stat -f %m "$sess")) / 60))
+	if [ -z "$mins" ]; then
+		mtime=$(file_mtime "$sess" 2>/dev/null) || continue
+		mins=$(((now - mtime) / 60))
+	fi
 	desc="$(human_minutes "$mins") · $title"
 	if [ "${DRY_RUN:-0}" = 1 ]; then
 		printf 'would label %-8s %s\n' "$pane" "$desc"
@@ -575,12 +620,11 @@ while read -r pane; do
 	fi
 	herdr pane report-metadata "$pane" --source omp-pane \
 		--applies-to-source herdr:omp --display-agent "$desc" >/dev/null 2>&1 || true
-done < <(printf '%s' "$panes_json" | jq -r '.result.panes[]? | .pane_id')
+done <<<"$inventory"
 
-# A herdr restart restores each pane's layout but not its command line, so every
-# parked pane comes back as a bare shell holding nothing, and the session it was
-# showing is reachable only through this log (2026-08-13: 32 of 41 panes came up
-# this way). Put them back the way they went to sleep — `omp-pane --parked`
+# A Herdr restart can restore the layout without restoring the command line.
+# Put the parked panes back from their exact on-disk checkpoints:
+# `omp-pane --parked`
 # re-opens the frozen view, which costs a pager instead of an omp.
 #
 # The marker is the baked frame, and it means exactly "parked, or a pager that
@@ -591,73 +635,8 @@ done < <(printf '%s' "$panes_json" | jq -r '.result.panes[]? | .pane_id')
 # NOT a discriminator: a pane parked in place keeps the shell it was launched
 # from, which is older than its own frame (wC:p11, 2026-08-15).
 #
-# Prune first: a frame for a pane herdr no longer lists is litter from a closed
-# pane, and 12 of 21 on this machine were exactly that. Unsent drafts are swept
-# on the same rule, and they need their own glob: a pane that never slept has a
-# draft and no frame, so a frame-only sweep left those behind forever - and a
-# reused pane id would then restore a stranger's text into a new composer.
-# A pane list that came back empty proves nothing is litter: a server that has
-# not restored its workspaces yet, or a named-session server with its own empty
-# pane set, would make every frame on this machine look like garbage and delete
-# the lot. Zero panes is zero evidence, so the prune is skipped, not trusted.
-prunable=1
-if [ "$(printf '%s' "$panes_json" | jq -r '(.result.panes | length) // 0' 2>/dev/null || printf 0)" = 0 ]; then
-	prunable=0
-	[ "${DRY_RUN:-0}" != 1 ] || printf 'skip prune: herdr reported no panes\n'
-fi
-seen=
-for litter in \
-	"$FROZEN_DIR"/*.ans "$FROZEN_DIR"/*.draft "$FROZEN_DIR"/*.session \
-	"$FROZEN_DIR"/*.cursor.json "$FROZEN_DIR"/*.live.*.json; do
-	[ "$prunable" = 1 ] || break
-	[ -e "$litter" ] || continue
-	base=$(basename "$litter")
-	case "$base" in
-	*.ans) pane=${base%.ans}; kind=frame ;;
-	*.draft) pane=${base%.draft}; kind=draft ;;
-	*.session) pane=${base%.session}; kind=session ;;
-	*.cursor.json) pane=${base%.cursor.json}; kind=cursor ;;
-	*.live.*.json) pane=${base%%.live.*}; kind=live ;;
-	*) continue ;;
-	esac
-	case " $seen " in *" $pane "*) continue ;; esac
-	seen="$seen $pane"
-	if printf '%s' "$panes_json" |
-		jq -e --arg p "$pane" '.result.panes[]? | select(.pane_id == $p)' >/dev/null 2>&1; then
-		continue
-	fi
-	# Do not delete state while any PID that owns a per-PID live record still
-	# exists; a delayed pane listing must not erase a live session's checkpoint.
-	owner_alive=0
-	for live_file in "$FROZEN_DIR/$pane.live."*.json; do
-		[ -e "$live_file" ] || continue
-		live_pid=${live_file##*.live.}
-		live_pid=${live_pid%.json}
-		valid_pid "$live_pid" || continue
-		if kill -0 "$live_pid" 2>/dev/null; then
-			owner_alive=1
-		fi
-	done
-	[ "$owner_alive" = 0 ] || continue
-	if [ "${DRY_RUN:-0}" = 1 ]; then
-		printf 'would drop stale %s %s\n' "$kind" "$pane"
-		continue
-	fi
-	rm -f "$FROZEN_DIR/$pane.ans" \
-		"$FROZEN_DIR/$pane.session" \
-		"$FROZEN_DIR/$pane.draft" \
-		"$FROZEN_DIR/$pane.cursor.json"
-	for live_file in "$FROZEN_DIR/$pane.live."*.json; do
-		[ -e "$live_file" ] || continue
-		live_pid=${live_file##*.live.}
-		live_pid=${live_pid%.json}
-		if valid_pid "$live_pid"; then
-			clear_live_record "$pane" "$live_pid"
-		else
-			rm -f "$live_file"
-		fi
-	done
-done
+# An absent ID in discovery is not proof that a durable frame, draft or
+# cursor is orphaned. Keep it rather than delete state during a restore.
 
 # Rendered views are the bulky part: two files per session per width, 26 MB for
 # one 35 MB conversation, 187 MB across this machine's fleet (2026-08-15). A
@@ -672,34 +651,25 @@ while IFS= read -r view; do
 	fi
 	rm -f "$view"
 done < <(find "$FROZEN_DIR" -maxdepth 1 -name '*.ans.txt' -mtime +7 2>/dev/null)
-cands=""
-while read -r pane; do
+while IFS=$'\t' read -r index pane status label display; do
 	[ -n "$pane" ] || continue
 	[ -z "$ONLY" ] || [ "$pane" = "$ONLY" ] || continue
 	frame="$FROZEN_DIR/$pane.ans"
 	[ -s "$frame" ] || continue
-	pinfo=$(herdr pane process-info --pane "$pane" 2>/dev/null) || continue
-	# omp, a pager, or the wrapper: the pane is not an orphaned shell.
-	printf '%s' "$pinfo" | jq -e '.result.process_info.foreground_processes[]?
-		| select(.cmdline | test("omp|less"))' >/dev/null 2>&1 && continue
-	spid=$(printf '%s' "$pinfo" | jq -r '.result.process_info.foreground_processes[]?.pid' | head -1)
-	[ -n "$spid" ] || continue
-	sage=$(pid_minutes "$spid")
-	[ -n "$sage" ] || sage=0
-	fmtime=$(stat -f %m "$frame" 2>/dev/null) || continue
+	fmtime=$(file_mtime "$frame" 2>/dev/null) || continue
 	fage=$(((now - fmtime) / 60))
 
 	# Use the saved branch checkpoint, never the frame text or the sleep log.
 	load_cursor "$pane" || continue
 	sess=$cursor_session
+	session_id=$cursor_session_id
 	leaf=$cursor_leaf
-	[ -f "$sess" ] || continue
+	pid=$cursor_pid
 
 	# herdr reuses pane ids. Restoring a cursor from another directory into a
 	# recycled pane would hand you somebody else's conversation, so retain the
 	# session-bucket ownership guard.
-	pcwd=$(printf '%s' "$panes_json" |
-		jq -r --arg p "$pane" '.result.panes[]? | select(.pane_id == $p) | .cwd // empty')
+	pcwd=$(jq -r --argjson i "$index" '.[$i].cwd // empty' <<<"$panes_json")
 	[ -n "$pcwd" ] || continue
 	case $pcwd in
 	"$HOME") want="-" ;;
@@ -708,27 +678,34 @@ while read -r pane; do
 	esac
 	got=$(basename "$(dirname "$sess")")
 	if [ "$got" != "$want" ]; then
-		[ "$got" = "${got%-*}-$(printf '%s' "$pcwd" | shasum -a256 | cut -d' ' -f1)" ] || continue
+		if [ "$got" != "${got%-*}-$(printf '%s' "$pcwd" | sha256_stdin)" ]; then
+			# Legacy external buckets need the session header as cwd proof.
+			scwd=$(jq -nr 'first(inputs | select(.type == "session")) | .cwd // empty' "$sess") || continue
+			[ "$scwd" = "$pcwd" ] || continue
+		fi
 	fi
+	discover_processes "$index" "$pane" || continue
+	# omp, a pager, or the wrapper: the pane is not an orphaned shell.
+	spid=$(restore_shell_pid "$pinfo") || continue
+	valid_pid "$spid" || continue
+	sage=$(pid_minutes "$spid") || continue
 
-	cands="$cands$pane	$sage	$fage	$sess	$leaf
-"
-done < <(printf '%s' "$panes_json" | jq -r '.result.panes[]? | .pane_id')
-
-# Two panes may share one session file while pointing at different leaves.
-# Keep one revival candidate per pane and let each wrapper consume its own
-# cursor; never deduplicate by session path.
-while IFS=$'\t' read -r pane sage fage sess leaf; do
-	[ -n "$pane" ] || continue
+	# Two panes may share a session file with different leaves. Resume each
+	# separately, and don't type if the shell or checkpoint changed.
 	if [ "${DRY_RUN:-0}" = 1 ]; then
 		printf 'would revive %-8s shell=%sm frame=%sm %s\n' "$pane" "$sage" "$fage" "$sess"
 		continue
 	fi
+	pinfo=$(process_info "$pane") || continue
+	[ "$(restore_shell_pid "$pinfo")" = "$spid" ] || continue
+	[ -s "$frame" ] && load_cursor "$pane" &&
+		[ "$cursor_session" = "$sess" ] && [ "$cursor_session_id" = "$session_id" ] &&
+		[ "$cursor_leaf" = "$leaf" ] && [ "$cursor_pid" = "$pid" ] || continue
 	pane_run_clean "$pane" omp-pane --parked || continue
 	printf '%s revived %s shell=%sm frame=%sm resume=%s leaf=%s\n' \
-		"$(date +%FT%T)" "$pane" "$sage" "$fage" "$sess" "$leaf" >>"$LOG"
+		"$(date +%FT%T)" "$pane" "$sage" "$fage" "$sess" "$leaf" >&2
 	revived=$((revived + 1))
-done < <(printf '%s' "$cands" | sort -t$'\t' -k1,1 -k3,3n)
+done <<<"$inventory"
 
 [ "${DRY_RUN:-0}" = 1 ] ||
 	printf 'slept %s, retired %s, badged %s, revived %s pane(s)\n' \
